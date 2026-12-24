@@ -2,7 +2,7 @@
 //!
 //! These types mirror the data structures from the Python implementation
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
 #[derive(Debug, Clone)]
 pub struct SystemInfoStatic {
@@ -47,15 +47,15 @@ pub struct SystemInfo<'a> {
 #[derive(Debug, Clone)]
 pub struct Status {
     pub time_stamp: DateTime<Utc>,
-    pub power_battery: f64, // W (positive = charging, negative = discharging)
-    pub power_wb: f64,      // W (positive = charging, negative = discharging)
-    pub power_home: f64,    // W
-    pub power_pv: f64,      // W
-    pub power_grid: f64,    // W (positive = to grid, negative = from grid)
-    pub power_add: f64,     // W
-    pub battery_soc: f64,   // %
-    pub autarky: f64,       // %
-    pub self_consumption: f64, // %
+    pub power_battery: i64, // W (positive = charging, negative = discharging)
+    pub power_wb: i64,      // W (positive = charging, negative = discharging)
+    pub power_home: i64,    // W
+    pub power_pv: i64,      // W
+    pub power_grid: i64,    // W (positive = from grid, negative = to grid)
+    pub power_add: i64,     // W
+    pub battery_soc: u64,   // %
+    pub autarky: u64,       // %
+    pub self_consumption: u64, // %
 }
 /// Battery data (polled at longer interval, e.g., 300s)
 /// Comprehensive battery information matching Python implementation
@@ -92,11 +92,11 @@ pub struct BatteryData {
     pub min_dcb_cell_temp: f64, // °C
 
     // Status and errors
-    pub status_code: f64,
-    pub error_code: f64,
+    pub status_code: u64,
+    pub error_code: u64,
 
     // Cycles and usage
-    pub charge_cycles: f64,
+    pub charge_cycles: u64,
     pub total_use_time: u64,       // seconds
     pub total_discharge_time: u64, // seconds
 
@@ -116,21 +116,17 @@ pub struct BatteryData {
     pub training_mode: bool,
 }
 
-/// Daily statistics (polled at longer interval)
+/// Lifetime energy counters (totals since commissioning)
 #[derive(Debug, Clone)]
-pub struct DailyStatistics {
-    pub time_stamp: DateTime<Utc>,
-    pub autarky: f64,             // %
-    pub consumption: f64,         // %
-    pub solar_production: f64,    // Wh
-    pub consumed_production: f64, // Wh
-    pub bat_power_in: f64,        // Wh
-    pub bat_power_out: f64,       // Wh
-    pub grid_power_in: f64,       // Wh
-    pub grid_power_out: f64,      // Wh
-    pub state_of_charge: f64,     // %
-    pub start: DateTime<Utc>,     // Unix timestamp
-    pub timespan: Duration,       // Duration in seconds
+pub struct EnergyCounters {
+    pub time_stamp: DateTime<Utc>, // Last counter update on the E3DC
+    pub solar_production: u64,     // Wh (DC)
+    pub ac_production: u64,        // Wh
+    pub consumption: u64,          // Wh
+    pub bat_power_in: u64,         // Wh
+    pub bat_power_out: u64,        // Wh
+    pub grid_power_in: u64,        // Wh
+    pub grid_power_out: u64,       // Wh
 }
 
 /// Battery info (index and DCB count)
@@ -158,7 +154,7 @@ pub struct DcbData {
     // State
     pub soc: f64, // %
     pub soh: f64, // % State of Health
-    pub cycle_count: f64,
+    pub cycle_count: u64,
     // Capacity
     pub design_capacity: f64,      // Ah
     pub design_voltage: f64,       // V
@@ -174,16 +170,16 @@ pub struct DcbData {
     // Device info
     pub device_name: String,
     pub manufacture_name: String,
-    pub manufacture_date: f64, // Unix timestamp
+    pub manufacture_date: u64, // Unix timestamp
     pub serial_code: String,
-    pub serial_no: f64, // Serial number as integer
-    pub fw_version: f64,
-    pub pcb_version: f64,
-    pub protocol_version: f64,
+    pub serial_no: u64, // Serial number as integer
+    pub fw_version: u64,
+    pub pcb_version: u64,
+    pub protocol_version: u64,
     // Status
-    pub error: f64,
-    pub warning: f64,
-    pub status: f64,
+    pub error: u64,
+    pub warning: u64,
+    pub status: u64,
     // Cell configuration
     // Note: E3DC often returns 0 for these values (firmware limitation).
     // Use cell_voltages.len() for actual series cell count.

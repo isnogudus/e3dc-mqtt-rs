@@ -5,9 +5,9 @@ A high-performance MQTT bridge for E3DC solar battery systems, written in Rust.
 ## Features
 
 - **Real-time Monitoring**: Publishes solar production, battery status, grid consumption, and more to MQTT
-- **Change Detection**: Only publishes values that have changed, reducing MQTT traffic
+- **JSON Snapshots**: One JSON object per topic and cycle - consistent values with a single timestamp, published every cycle
 - **Detailed Battery Data**: Complete DCB (DC Battery Controller) information including individual cell voltages and temperatures
-- **Daily Statistics**: Autarky, self-consumption, energy production and consumption totals
+- **Lifetime Totals**: Energy counters since commissioning (production, consumption, grid, battery)
 - **Non-blocking**: Synchronous architecture with precise timing - no async complexity
 - **Let it Crash**: Follows Erlang philosophy - crashes on errors for systemd/Docker to restart
 - **Production Ready**: Type-safe, well-tested, handles edge cases properly
@@ -47,11 +47,17 @@ username = "your@email.com"      # E3DC portal username
 password = "your-password"        # E3DC portal password
 key = "your-rscp-key"            # RSCP encryption key from E3DC settings
 interval = "5s"                   # Status update interval
-statistic_update_interval = "60s" # Statistics update interval
+statistic_update_interval = "5m"  # Totals and battery update interval
+# max_invalid_polls = 5          # Optional: give up after this many consecutive polls
+                                  # of one topic with invalid values (default: 5)
 
 [mqtt]
 host = "mqtt.example.com"         # MQTT broker hostname
-port = 1883                       # MQTT broker port (1883 or 8883 for TLS)
+# port = 1883                     # MQTT broker port (default: 1883, with TLS 8883)
+# tls = true                      # Optional: Connect via TLS
+# ca_file = "/etc/ssl/mqtt-ca.crt" # Optional: PEM file with the CA or self-signed broker
+                                  # certificate (absolute path, no "~").
+                                  # Default: system trust store
 root = "e3dc"                     # MQTT root topic
 username = "mqtt-user"            # MQTT username
 password = "mqtt-password"        # MQTT password
@@ -145,65 +151,105 @@ Each instance will maintain its own independent MQTT connection to the broker.
 
 ## MQTT Topics
 
-All topics are published under `{root}/{device-id}/` (e.g., `e3dc/S10E-12345678/`)
+All topics are published under `{root}/{device-id}/` (e.g., `e3dc/S10E-12345678/`).
+All messages are retained. Apart from `online`, every topic carries one JSON object: a
+consistent snapshot of one poll with a single timestamp (`time`, RFC3339, UTC, whole seconds). Every
+value is published every cycle, whether it changed or not.
 
-### System Info (retained)
+| Topic | Published | Content |
+|---|---|---|
+| `online` | startup / shutdown / last will | `true` or `false` |
+| `info` | once at startup | System information |
+| `status` | every `interval` (default 5s) | Real-time power values |
+| `status_totals` | every `statistic_update_interval` (default 5m) | Lifetime energy counters |
+| `battery/{index}` | every `statistic_update_interval` | Battery details including all DCBs |
 
-Published once at startup:
+If the E3DC delivers a value that cannot be real (NaN, infinite, negative counter), the
+whole snapshot is dropped: nothing is published for that poll, the last good retained
+message stays on the broker (its `time` shows its age) and a warning is logged. After
+`max_invalid_polls` consecutive invalid polls of one topic the bridge exits like on any
+other E3DC error. A made-up `0` is never published - it would look like a measurement or,
+for the totals, like a counter reset.
 
-- `info` - Full system information as JSON
+The statistic cycle runs 3 minutes behind the interval grid (e.g. 10:18:00 for `"15m"`),
+because the E3DC updates its energy counters about 2 minutes after every full quarter of
+an hour.
 
-### Real-time Status
+### `status`
 
-Published every `interval` (default: 5 seconds), only if changed:
+```json
+{
+  "time": "2026-09-20T10:38:47Z",
+  "solar_production": 788,
+  "house_consumption": 729,
+  "solar_production_excess": 59,
+  "battery_charge": 66,
+  "battery_discharge": 0,
+  "battery_consumption": 66,
+  "consumption_from_grid": 7,
+  "export_to_grid": 0,
+  "grid_production": 7,
+  "wb_consumption": 0,
+  "additional": 0,
+  "state_of_charge": 2,
+  "autarky": 99,
+  "self_consumption": 100
+}
+```
 
-- `status/time` - Timestamp (RFC3339)
-- `status/solar_production` - Solar production (W)
-- `status/battery_charge` - Battery charging power (W)
-- `status/battery_discharge` - Battery discharging power (W)
-- `status/house_consumption` - House consumption (W)
-- `status/grid_production` - Grid feed-in power (W)
-- `status/consumption_from_grid` - Grid consumption (W)
-- `status/state_of_charge` - Battery SOC (%)
-- `status/autarky` - Current autarky (%)
-- `status/self_consumption` - Current self-consumption (%)
+Power values are whole W, `state_of_charge`, `autarky` and `self_consumption` whole %.
+`battery_consumption` (positive = charging) and `grid_production` (positive = consumption
+from grid) are the signed values, the `*_charge`/`*_discharge` and
+`consumption_from_grid`/`export_to_grid` pairs are the same values split by direction.
 
-### Daily Statistics
+### `status_totals`
 
-Published every `statistic_update_interval` (default: 60 seconds):
+Energy counters in whole Wh since commissioning, suitable for `total_increasing` sensors (e.g.
+the Home Assistant energy dashboard). `time` is the last counter update on the E3DC,
+which happens every 15 minutes.
 
-- `status_sums/autarky_today` - Daily autarky (%)
-- `status_sums/self_consumption_today` - Daily self-consumption (%)
-- `status_sums/solar_production_today` - Solar production today (Wh)
-- `status_sums/house_consumption_today` - House consumption today (Wh)
-- `status_sums/battery_charge_today` - Battery charged today (Wh)
-- `status_sums/battery_discharge_today` - Battery discharged today (Wh)
-- `status_sums/export_to_grid_today` - Grid feed-in today (Wh)
-- `status_sums/consumption_from_grid_today` - Grid consumption today (Wh)
+```json
+{
+  "time": "2026-09-20T10:30:00Z",
+  "solar_production_total": 41979280,
+  "ac_production_total": 36974580,
+  "house_consumption_total": 60424088,
+  "battery_charge_total": 9908510,
+  "battery_discharge_total": 9561104,
+  "export_to_grid_total": 14403880,
+  "consumption_from_grid_total": 37401008
+}
+```
 
-### Battery Details
+### `battery/{index}`
 
-Published for each battery (index 0, 1, ...) every `statistic_update_interval`:
+One object per battery: state of charge (`rsoc`, `rsoc_real`, `asoc`), voltages, `current`,
+capacities (`fcc`, `rc`, `design_capacity`, `usable_capacity`), limits, `charge_cycles`,
+status and error codes. `dcbs` is an array with one object per DCB (DC Battery Controller)
+module, including `soc`, `soh`, `cycle_count`, serial numbers, firmware versions and the
+cell arrays `voltages` (V) and `temperatures` (°C).
 
-- `status/battery:{index}/rsoc` - Real state of charge (%)
-- `status/battery:{index}/voltage` - Battery voltage (V)
-- `status/battery:{index}/current` - Battery current (A)
-- `status/battery:{index}/temperature` - Battery temperature (°C)
-- `status/battery:{index}/charge_cycles` - Total charge cycles
-- `status/battery:{index}/device_name` - Battery model
+### Home Assistant Example
 
-#### DCB (DC Battery Controller) Data
-
-For each DCB module (index 0, 1, ...) per battery:
-
-- `status/battery:{bat}/dcb:{dcb}/voltages` - Cell voltages as JSON array (V)
-- `status/battery:{bat}/dcb:{dcb}/temperatures` - Cell temperatures as JSON array (°C)
-- `status/battery:{bat}/dcb:{dcb}/voltage` - Module voltage (V)
-- `status/battery:{bat}/dcb:{dcb}/current` - Module current (A)
-- `status/battery:{bat}/dcb:{dcb}/soc` - Module SOC (%)
-- `status/battery:{bat}/dcb:{dcb}/soh` - Module state of health (%)
-- `status/battery:{bat}/dcb:{dcb}/cycle_count` - Module charge cycles
-- `status/battery:{bat}/dcb:{dcb}/serial_no` - Module serial number
+```yaml
+mqtt:
+  sensor:
+    - name: "E3DC Solar Production"
+      state_topic: "e3dc/S10E-12345678/status"
+      value_template: "{{ value_json.solar_production }}"
+      unit_of_measurement: "W"
+      device_class: power
+      state_class: measurement
+      availability_topic: "e3dc/S10E-12345678/online"
+      payload_available: "true"
+      payload_not_available: "false"
+    - name: "E3DC Solar Production Total"
+      state_topic: "e3dc/S10E-12345678/status_totals"
+      value_template: "{{ value_json.solar_production_total }}"
+      unit_of_measurement: "Wh"
+      device_class: energy
+      state_class: total_increasing
+```
 
 ## Architecture
 
@@ -232,14 +278,13 @@ src/
 └── mqtt/
     ├── mod.rs          # MQTT module exports
     ├── publisher.rs    # MQTT publishing logic
-    ├── context.rs      # Publishing abstraction
     └── types.rs        # MQTT data structures
 ```
 
 ### Key Technical Decisions
 
 1. **Synchronous I/O**: No async/tokio - simpler code, easier debugging
-2. **Change Detection**: Publish only changed values to reduce MQTT traffic
+2. **JSON Snapshots**: One object per topic, published every cycle - consistent and predictable for consumers
 3. **Type Safety**: Strong typing throughout, no stringly-typed data
 4. **Precise Timing**: Compensates for execution time to hit exact intervals
 5. **Single Thread**: MQTT event loop runs in background thread, main loop is single-threaded
@@ -273,10 +318,10 @@ docker logs -f e3dc-mqtt-container
 mosquitto_sub -h mqtt.example.com -u user -P pass -v -t "e3dc/#"
 
 # Real-time status only
-mosquitto_sub -h mqtt.example.com -u user -P pass -v -t "e3dc/+/status/#"
+mosquitto_sub -h mqtt.example.com -u user -P pass -v -t "e3dc/+/status"
 
-# Daily statistics only
-mosquitto_sub -h mqtt.example.com -u user -P pass -v -t "e3dc/+/status_sums/#"
+# Lifetime totals only
+mosquitto_sub -h mqtt.example.com -u user -P pass -v -t "e3dc/+/status_totals"
 ```
 
 ## Troubleshooting
@@ -354,13 +399,13 @@ cargo tree
 
 - **CPU**: < 1% on modern hardware
 - **Memory**: ~5-10 MB RSS
-- **Network**: Minimal - only changed values are published
+- **Network**: Minimal - one small message per status interval
 - **Latency**: < 100ms from E3DC query to MQTT publish
 
 ## Security Considerations
 
 - Store `config.toml` with restricted permissions (0600)
-- Use TLS for MQTT connection (port 8883)
+- Use TLS for the MQTT connection (`tls = true`)
 - Credentials are never logged (redacted in debug output)
 - No remote access - runs locally on your network
 

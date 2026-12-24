@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use serde::Serialize;
 
 use crate::e3dc;
@@ -8,33 +8,40 @@ fn round(value: f64, decimals: i32) -> f64 {
     (value * multiplier).round() / multiplier
 }
 
+/// Timestamps are published with second precision: a stable format
+/// (`2026-09-20T10:38:47Z`), sub-seconds carry no information at our poll rates
+fn whole_seconds(time: DateTime<Utc>) -> DateTime<Utc> {
+    time.trunc_subsecs(0)
+}
+
+#[derive(Serialize)]
 pub struct Status {
     pub time: DateTime<Utc>,
-    pub additional: f64,
-    pub autarky: f64,
-    pub battery_charge: f64,
-    pub battery_discharge: f64,
-    pub battery_consumption: f64,
-    pub consumption_from_grid: f64,
-    pub export_to_grid: f64,
-    pub grid_production: f64,
-    pub house_consumption: f64,
-    pub self_consumption: f64,
-    pub solar_production: f64,
-    pub solar_production_excess: f64,
-    pub state_of_charge: f64,
-    pub wb_consumption: f64,
+    pub additional: i64,
+    pub autarky: u64,
+    pub battery_charge: i64,
+    pub battery_discharge: i64,
+    pub battery_consumption: i64,
+    pub consumption_from_grid: i64,
+    pub export_to_grid: i64,
+    pub grid_production: i64,
+    pub house_consumption: i64,
+    pub self_consumption: u64,
+    pub solar_production: i64,
+    pub solar_production_excess: i64,
+    pub state_of_charge: u64,
+    pub wb_consumption: i64,
 }
 
 /// Splits a signed value into positive and negative parts.
 ///
 /// Returns `(value, 0)` if positive, `(0, abs(value))` if negative.
 /// Used for separating bidirectional metrics (e.g., grid import/export).
-fn split_val(value: f64) -> (f64, f64) {
-    if value >= 0.0 {
-        (value, 0.0)
+fn split_val(value: i64) -> (i64, i64) {
+    if value >= 0 {
+        (value, 0)
     } else {
-        (0.0, value.abs())
+        (0, -value)
     }
 }
 
@@ -51,9 +58,9 @@ impl Status {
         let solar_production_excess = status.power_pv - status.power_home;
 
         Status {
-            time: status.time_stamp,
+            time: whole_seconds(status.time_stamp),
             additional,
-            autarky: round(status.autarky, 1),
+            autarky: status.autarky,
             battery_charge,
             battery_discharge,
             battery_consumption: status.power_battery,
@@ -61,7 +68,7 @@ impl Status {
             export_to_grid,
             grid_production: status.power_grid,
             house_consumption: status.power_home,
-            self_consumption: round(status.self_consumption, 1),
+            self_consumption: status.self_consumption,
             solar_production: status.power_pv,
             solar_production_excess,
             state_of_charge: status.battery_soc,
@@ -103,7 +110,7 @@ impl<'a> SystemInfo<'a> {
     pub fn from_e3dc(info: &'a e3dc::SystemInfo) -> Self {
         let derate_percent = round(info.derate_percent, 2);
         Self {
-            time: info.time_stamp,
+            time: whole_seconds(info.time_stamp),
             derate_percent,
             derate_power: info.derate_power,
             external_source_available: info.external_source_available,
@@ -128,6 +135,7 @@ impl<'a> SystemInfo<'a> {
     }
 }
 
+#[derive(Serialize)]
 pub struct DcbData {
     pub index: u64,
     // Current measurements
@@ -138,7 +146,7 @@ pub struct DcbData {
     // State
     pub soc: f64, // %
     pub soh: f64, // % State of Health
-    pub cycle_count: f64,
+    pub cycle_count: u64,
     // Capacity
     pub design_capacity: f64,      // Ah
     pub design_voltage: f64,       // V
@@ -154,16 +162,16 @@ pub struct DcbData {
     // Device info
     pub device_name: String,
     pub manufacture_name: String,
-    pub manufacture_date: f64, // Unix timestamp
+    pub manufacture_date: u64, // Unix timestamp
     pub serial_code: String,
-    pub serial_no: f64, // Serial number as integer
-    pub fw_version: f64,
-    pub pcb_version: f64,
-    pub protocol_version: f64,
+    pub serial_no: u64, // Serial number as integer
+    pub fw_version: u64,
+    pub pcb_version: u64,
+    pub protocol_version: u64,
     // Status
-    pub error: f64,
-    pub warning: f64,
-    pub status: f64,
+    pub error: u64,
+    pub warning: u64,
+    pub status: u64,
     // Cell configuration
     // Note: E3DC often returns 0 for these values (firmware limitation).
     // Use cell_voltages.len() for actual series cell count.
@@ -220,6 +228,7 @@ impl DcbData {
     }
 }
 
+#[derive(Serialize)]
 pub struct BatteryData {
     pub index: u64,
     pub time: DateTime<Utc>,
@@ -252,11 +261,11 @@ pub struct BatteryData {
     pub min_dcb_cell_temp: f64, // °C
 
     // Status and errors
-    pub status_code: f64,
-    pub error_code: f64,
+    pub status_code: u64,
+    pub error_code: u64,
 
     // Cycles and usage
-    pub charge_cycles: f64,
+    pub charge_cycles: u64,
     pub total_use_time: u64,       // seconds
     pub total_discharge_time: u64, // seconds
 
@@ -274,7 +283,7 @@ pub struct BatteryData {
 impl BatteryData {
     pub fn from_e3dc(data: &e3dc::BatteryData) -> Self {
         Self {
-            time: data.time_stamp,
+            time: whole_seconds(data.time_stamp),
             asoc: data.asoc,
             charge_cycles: data.charge_cycles,
             current: round(data.current, 2),
@@ -307,36 +316,29 @@ impl BatteryData {
     }
 }
 
-pub struct DailyStatistics {
+#[derive(Serialize)]
+pub struct EnergyCounters {
     pub time: DateTime<Utc>,
-    pub autarky_today: f64,               // %
-    pub self_consumption_today: f64,      // %
-    pub solar_production_today: f64,      // Wh
-    pub house_consumption_today: f64,     // Wh
-    pub battery_charge_today: f64,        // Wh
-    pub battery_discharge_today: f64,     // Wh
-    pub export_to_grid_today: f64,        // Wh
-    pub consumption_from_grid_today: f64, // Wh
-    pub state_of_charge_today: f64,       // %
-    pub start: DateTime<Utc>,             // Unix timestamp
-    pub timespan: Duration,               // Duration in seconds
+    pub solar_production_total: u64,     // Wh
+    pub ac_production_total: u64,        // Wh
+    pub house_consumption_total: u64,    // Wh
+    pub battery_charge_total: u64,       // Wh
+    pub battery_discharge_total: u64,    // Wh
+    pub export_to_grid_total: u64,       // Wh
+    pub consumption_from_grid_total: u64, // Wh
 }
 
-impl DailyStatistics {
-    pub fn from_e3dc(stat: &e3dc::DailyStatistics) -> Self {
+impl EnergyCounters {
+    pub fn from_e3dc(counters: &e3dc::EnergyCounters) -> Self {
         Self {
-            time: stat.time_stamp,
-            autarky_today: round(stat.autarky, 1),
-            battery_charge_today: stat.bat_power_in,
-            battery_discharge_today: stat.bat_power_out,
-            self_consumption_today: round(stat.consumed_production, 1),
-            house_consumption_today: stat.consumption,
-            export_to_grid_today: stat.grid_power_in,
-            consumption_from_grid_today: stat.grid_power_out,
-            start: stat.start,
-            state_of_charge_today: round(stat.state_of_charge, 1),
-            solar_production_today: stat.solar_production,
-            timespan: stat.timespan,
+            time: whole_seconds(counters.time_stamp),
+            solar_production_total: counters.solar_production,
+            ac_production_total: counters.ac_production,
+            house_consumption_total: counters.consumption,
+            battery_charge_total: counters.bat_power_in,
+            battery_discharge_total: counters.bat_power_out,
+            export_to_grid_total: counters.grid_power_in,
+            consumption_from_grid_total: counters.grid_power_out,
         }
     }
 }

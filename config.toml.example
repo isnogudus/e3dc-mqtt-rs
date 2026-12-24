@@ -10,13 +10,18 @@ password = "your-password"
 key = "your-rscp-key"
 interval = "5s"
 statistic_update_interval = "5m"
+# Give up after this many consecutive polls of one topic with invalid values (e.g. NaN).
+# Until then such a poll is skipped and nothing is published for it.
+# max_invalid_polls = 5
 
 [mqtt]
 root = "e3dc"
-# TCP connection
 host = "mqtt.example.com"
-port = 8883
-# Unix socket (if set, host/port are ignored)
-# socket = "/var/run/mosquitto/mosquitto.sock"
+# Default port: 1883, with TLS 8883
+# port = 1883
+# TLS; ca_file is a PEM file with the CA or self-signed broker certificate
+# (absolute path). Without ca_file the system trust store is used.
+# tls = true
+# ca_file = "/etc/ssl/mqtt-ca.crt"
 username = "mqtt-user"
 password = "mqtt-password"
