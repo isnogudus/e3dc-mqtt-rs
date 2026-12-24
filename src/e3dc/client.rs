@@ -6,7 +6,7 @@ use std::{any::Any, collections::HashMap};
 
 use super::types::*;
 use crate::errors::E3dcError;
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::DateTime;
 use rscp::{
     tags::{BAT, DB, EMS, INFO},
     Client, Frame, GetItem, Item,
@@ -110,6 +110,39 @@ fn any_to_f64(value: &Box<dyn Any>) -> Result<f64, E3dcError> {
     }
     Err(E3dcError::Type(format!(
         "Cannot convert {:?} to f64",
+        (**value).type_id()
+    )))
+}
+
+fn any_to_i64(value: &Box<dyn Any>) -> Result<i64, E3dcError> {
+    if let Some(&v) = value.downcast_ref::<i8>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<u8>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<i16>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<u16>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<i32>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<u32>() {
+        return Ok(v.into());
+    }
+    if let Some(&v) = value.downcast_ref::<i64>() {
+        return Ok(v);
+    }
+    if let Some(&v) = value.downcast_ref::<u64>() {
+        return v
+            .try_into()
+            .map_err(|_| E3dcError::Type(format!("u64 {} is too large for i64", v)));
+    }
+    Err(E3dcError::Type(format!(
+        "Cannot convert {:?} to i64",
         (**value).type_id()
     )))
 }
@@ -253,6 +286,27 @@ fn get_number(items: &[&Item], tag: u32) -> Result<f64, E3dcError> {
     any_to_f64(data)
 }
 
+/// Round to a whole number, as the E3DC delivers percentages and Wh counters as floating
+/// point numbers. Values that cannot be real are an error instead of a made-up 0, which
+/// would look like a measurement or a counter reset.
+fn whole(field: &'static str, value: f64) -> Result<u64, E3dcError> {
+    let rounded = value.round();
+    if rounded.is_finite() && rounded >= 0.0 {
+        Ok(rounded as u64)
+    } else {
+        Err(E3dcError::InvalidValue { field, value })
+    }
+}
+
+fn get_whole(items: &[&Item], tag: u32, field: &'static str) -> Result<u64, E3dcError> {
+    whole(field, get_number(items, tag)?)
+}
+
+fn get_signed(items: &[&Item], tag: u32) -> Result<i64, E3dcError> {
+    let data = find_item_data(items, tag)?;
+    any_to_i64(data)
+}
+
 fn get_integer(items: &[&Item], tag: u32) -> Result<u64, E3dcError> {
     let data = find_item_data(items, tag)?;
     any_to_u64(data)
@@ -294,7 +348,7 @@ impl E3dcClient {
         info!("✓ Connected to E3DC successfully!");
         let batteries = Self::get_batteries(&mut client)?;
         let info = Self::get_system_info_static(&mut client)?;
-        let device_id = format!("{}-{}", &info.model, &info.serial_number);
+        let device_id = format!("{}-{}", info.model, info.serial_number);
         info!("Device ID: {}", device_id);
 
         Ok(Self {
@@ -475,16 +529,17 @@ impl E3dcClient {
         let time_stamp = response.time_stamp;
         let all_items = any_to_items(&response.items)?;
 
-        // Extract values - use get_item_data for i32 (works reliably)
-        let power_add = get_number(&all_items, EMS::POWER_ADD.into())?;
-        let power_pv = get_number(&all_items, EMS::POWER_PV.into())?;
-        let power_battery = get_number(&all_items, EMS::POWER_BAT.into())?;
-        let power_grid = get_number(&all_items, EMS::POWER_GRID.into())?;
-        let power_home = get_number(&all_items, EMS::POWER_HOME.into())?;
-        let power_wb = get_number(&all_items, EMS::POWER_WB_ALL.into())?;
-        let battery_soc = get_number(&all_items, EMS::BAT_SOC.into())?;
-        let autarky = get_number(&all_items, EMS::AUTARKY.into())?;
-        let self_consumption = get_number(&all_items, EMS::SELF_CONSUMPTION.into())?;
+        // The EMS delivers powers as whole watts and the SOC as whole percent
+        let power_add = get_signed(&all_items, EMS::POWER_ADD.into())?;
+        let power_pv = get_signed(&all_items, EMS::POWER_PV.into())?;
+        let power_battery = get_signed(&all_items, EMS::POWER_BAT.into())?;
+        let power_grid = get_signed(&all_items, EMS::POWER_GRID.into())?;
+        let power_home = get_signed(&all_items, EMS::POWER_HOME.into())?;
+        let power_wb = get_signed(&all_items, EMS::POWER_WB_ALL.into())?;
+        let battery_soc = get_integer(&all_items, EMS::BAT_SOC.into())?;
+        let autarky = get_whole(&all_items, EMS::AUTARKY.into(), "autarky")?;
+        let self_consumption =
+            get_whole(&all_items, EMS::SELF_CONSUMPTION.into(), "self_consumption")?;
 
         Ok(Status {
             time_stamp,
@@ -656,10 +711,10 @@ impl E3dcClient {
             max_dcb_cell_temp: get_number(&bat_data_items, BAT::MAX_DCB_CELL_TEMPERATURE.into())?,
             min_dcb_cell_temp: get_number(&bat_data_items, BAT::MIN_DCB_CELL_TEMPERATURE.into())?,
             // Status and errors
-            status_code: get_number(&bat_data_items, BAT::STATUS_CODE.into())?,
-            error_code: get_number(&bat_data_items, BAT::ERROR_CODE.into())?,
+            status_code: get_integer(&bat_data_items, BAT::STATUS_CODE.into())?,
+            error_code: get_integer(&bat_data_items, BAT::ERROR_CODE.into())?,
             // Cycles and usage
-            charge_cycles: get_number(&bat_data_items, BAT::CHARGE_CYCLES.into())?,
+            charge_cycles: get_integer(&bat_data_items, BAT::CHARGE_CYCLES.into())?,
             total_use_time: get_integer(&bat_data_items, BAT::TOTAL_USE_TIME.into())?,
             total_discharge_time: get_integer(&bat_data_items, BAT::TOTAL_DISCHARGE_TIME.into())?,
             // Device info
@@ -793,7 +848,7 @@ impl E3dcClient {
             // State
             soc: get_number(&dcb_info_items, BAT::DCB_SOC.into())?,
             soh: get_number(&dcb_info_items, BAT::DCB_SOH.into())?,
-            cycle_count: get_number(&dcb_info_items, BAT::DCB_CYCLE_COUNT.into())?,
+            cycle_count: get_integer(&dcb_info_items, BAT::DCB_CYCLE_COUNT.into())?,
             // Capacity
             design_capacity: get_number(&dcb_info_items, BAT::DCB_DESIGN_CAPACITY.into())?,
             design_voltage: get_number(&dcb_info_items, BAT::DCB_DESIGN_VOLTAGE.into())?,
@@ -821,16 +876,16 @@ impl E3dcClient {
             // Device info
             device_name: get_string(&dcb_info_items, BAT::DCB_DEVICE_NAME.into())?,
             manufacture_name: get_string(&dcb_info_items, BAT::DCB_MANUFACTURE_NAME.into())?,
-            manufacture_date: get_number(&dcb_info_items, BAT::DCB_MANUFACTURE_DATE.into())?,
+            manufacture_date: get_integer(&dcb_info_items, BAT::DCB_MANUFACTURE_DATE.into())?,
             serial_code: get_string(&dcb_info_items, BAT::DCB_SERIALCODE.into())?,
-            serial_no: get_number(&dcb_info_items, BAT::DCB_SERIALNO.into())?,
-            fw_version: get_number(&dcb_info_items, BAT::DCB_FW_VERSION.into())?,
-            pcb_version: get_number(&dcb_info_items, BAT::DCB_PCB_VERSION.into())?,
-            protocol_version: get_number(&dcb_info_items, BAT::DCB_PROTOCOL_VERSION.into())?,
+            serial_no: get_integer(&dcb_info_items, BAT::DCB_SERIALNO.into())?,
+            fw_version: get_integer(&dcb_info_items, BAT::DCB_FW_VERSION.into())?,
+            pcb_version: get_integer(&dcb_info_items, BAT::DCB_PCB_VERSION.into())?,
+            protocol_version: get_integer(&dcb_info_items, BAT::DCB_PROTOCOL_VERSION.into())?,
             // Status
-            error: get_number(&dcb_info_items, BAT::DCB_ERROR.into())?,
-            warning: get_number(&dcb_info_items, BAT::DCB_WARNING.into())?,
-            status: get_number(&dcb_info_items, BAT::DCB_STATUS.into())?,
+            error: get_integer(&dcb_info_items, BAT::DCB_ERROR.into())?,
+            warning: get_integer(&dcb_info_items, BAT::DCB_WARNING.into())?,
+            status: get_integer(&dcb_info_items, BAT::DCB_STATUS.into())?,
             // Cell configuration
             series_cell_count: actual_series_cell_count,
             parallel_cell_count,
@@ -841,83 +896,32 @@ impl E3dcClient {
         })
     }
 
-    /// Get daily statistics for today
-    pub fn get_daily_statistics(
-        &mut self,
-        stat_interval: Duration,
-    ) -> Result<DailyStatistics, E3dcError> {
-        // Get start of today (midnight) in UTC
-        let now = Utc::now();
-
-        let timespan = Duration::seconds(now.num_seconds_from_midnight().into());
-        let start = now - timespan;
-
-        if timespan <= stat_interval {
-            let yesterday = start - Duration::days(1);
-            self.get_db_data_timestamp(yesterday, Duration::hours(1))
-        } else {
-            self.get_db_data_timestamp(start, timespan)
-        }
-    }
-
-    /// Get database statistics for a specific timespan
-    pub fn get_db_data_timestamp(
-        &mut self,
-        start: DateTime<Utc>,
-        timespan: Duration,
-    ) -> Result<DailyStatistics, E3dcError> {
+    /// Get lifetime energy counters (totals since commissioning)
+    ///
+    /// The E3DC updates these counters every 15 minutes.
+    pub fn get_energy_counters(&mut self) -> Result<EnergyCounters, E3dcError> {
         let mut frame = Frame::new();
+        frame.push_item(empty_item(DB::ENERGY_COUNTERS.into()));
 
-        // Create DB_REQ_HISTORY_DATA_DAY container with time parameters
-        let time_params = vec![
-            Item {
-                tag: DB::HISTORY_TIME_START.into(),
-                data: Some(Box::new(u64::try_from(start.timestamp()).map_err(
-                    |_| E3dcError::ParseError(format!("Invalid timestamp: {}", start)),
-                )?)),
-            },
-            Item {
-                tag: DB::HISTORY_TIME_INTERVAL.into(),
-                data: Some(Box::new(timespan.num_seconds())),
-            },
-            Item {
-                tag: DB::HISTORY_TIME_SPAN.into(),
-                data: Some(Box::new(timespan.num_seconds())),
-            },
-        ];
-
-        frame.push_item(Item {
-            tag: DB::HISTORY_DATA_DAY.into(),
-            data: Some(Box::new(time_params)),
-        });
-
-        let response = self.client.send_receive_frame(&frame)?;
-
-        let time_stamp = response.time_stamp;
+        let response = self.send_request(frame)?;
         let all_items = any_to_items(&response.items)?;
-        // Extract SUM_CONTAINER from response
+        let counters = get_items(&all_items, DB::ENERGY_COUNTERS.into())?;
 
-        // Find HISTORY_DATA_DAY response container
-        let history_container = get_items(&all_items, DB::HISTORY_DATA_DAY.into())?;
+        let millis = get_integer(&counters, DB::PARAM_TIME.into())?;
+        let time_stamp = i64::try_from(millis)
+            .ok()
+            .and_then(DateTime::from_timestamp_millis)
+            .ok_or_else(|| E3dcError::ParseError(format!("Invalid timestamp: {}", millis)))?;
 
-        // Find SUM_CONTAINER within history data
-        let sum_container = get_items(&history_container, DB::SUM_CONTAINER.into())?;
-
-        // Helper to extract values from SUM_CONTAINER
-
-        Ok(DailyStatistics {
+        Ok(EnergyCounters {
             time_stamp,
-            autarky: get_number(&sum_container, DB::AUTARKY.into())?,
-            consumed_production: get_number(&sum_container, DB::CONSUMED_PRODUCTION.into())?,
-            solar_production: get_number(&sum_container, DB::DC_POWER.into())?,
-            consumption: get_number(&sum_container, DB::CONSUMPTION.into())?,
-            bat_power_in: get_number(&sum_container, DB::BAT_POWER_IN.into())?,
-            bat_power_out: get_number(&sum_container, DB::BAT_POWER_OUT.into())?,
-            grid_power_in: get_number(&sum_container, DB::GRID_POWER_IN.into())?,
-            grid_power_out: get_number(&sum_container, DB::GRID_POWER_OUT.into())?,
-            state_of_charge: get_number(&sum_container, DB::BAT_CHARGE_LEVEL.into())?,
-            start,
-            timespan,
+            solar_production: get_whole(&counters, DB::DC_POWER.into(), "solar_production")?,
+            ac_production: get_whole(&counters, DB::PRODUCTION_POWER.into(), "ac_production")?,
+            consumption: get_whole(&counters, DB::CONSUMPTION.into(), "consumption")?,
+            bat_power_in: get_whole(&counters, DB::BAT_POWER_IN.into(), "bat_power_in")?,
+            bat_power_out: get_whole(&counters, DB::BAT_POWER_OUT.into(), "bat_power_out")?,
+            grid_power_in: get_whole(&counters, DB::GRID_POWER_IN.into(), "grid_power_in")?,
+            grid_power_out: get_whole(&counters, DB::GRID_POWER_OUT.into(), "grid_power_out")?,
         })
     }
 }
@@ -929,6 +933,28 @@ impl Drop for E3dcClient {
             tracing::warn!("Error disconnecting E3DC: {:?}", e);
         } else {
             tracing::info!("E3DC client disconnected");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whole_rounds_valid_values() {
+        assert_eq!(whole("autarky", 99.5).unwrap(), 100);
+        assert_eq!(whole("autarky", 0.2).unwrap(), 0);
+        assert_eq!(whole("solar_production", 41978868.0).unwrap(), 41978868);
+    }
+
+    #[test]
+    fn whole_rejects_values_that_cannot_be_real() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(matches!(
+                whole("autarky", value),
+                Err(E3dcError::InvalidValue { field: "autarky", .. })
+            ));
         }
     }
 }

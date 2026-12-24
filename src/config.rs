@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Log level for the application
@@ -90,6 +90,15 @@ pub struct E3dcConfig {
     /// Statistics update interval (e.g., "5m", "300s")
     #[serde(default = "default_statistic_interval", with = "humantime_serde")]
     pub statistic_update_interval: Duration,
+
+    /// Give up after this many consecutive polls of one topic with invalid values
+    /// (e.g. NaN). Until then such a poll is skipped and nothing is published for it.
+    #[serde(default = "default_max_invalid_polls")]
+    pub max_invalid_polls: u32,
+}
+
+fn default_max_invalid_polls() -> u32 {
+    5
 }
 
 fn default_interval() -> Duration {
@@ -109,6 +118,7 @@ impl std::fmt::Debug for E3dcConfig {
             .field("key", &"***REDACTED***")
             .field("interval", &self.interval)
             .field("statistic_update_interval", &self.statistic_update_interval)
+            .field("max_invalid_polls", &self.max_invalid_polls)
             .finish()
     }
 }
@@ -123,9 +133,16 @@ pub struct MqttConfig {
     /// MQTT broker hostname
     pub host: String,
 
-    /// MQTT broker port (default 1883)
-    #[serde(default = "default_mqtt_port")]
-    pub port: u16,
+    /// MQTT broker port (default 1883, with TLS 8883)
+    pub port: Option<u16>,
+
+    /// Connect via TLS (default false)
+    #[serde(default)]
+    pub tls: bool,
+
+    /// PEM file with the CA or self-signed broker certificate to trust.
+    /// If not set, the system trust store is used. Requires `tls = true`.
+    pub ca_file: Option<PathBuf>,
 
     /// MQTT client ID (optional, defaults to "e3dc-mqtt-rs-{device-id}")
     /// Set different IDs to run multiple instances against the same E3DC
@@ -142,15 +159,20 @@ fn default_mqtt_root() -> String {
     "e3dc".to_string()
 }
 
-fn default_mqtt_port() -> u16 {
-    1883
+impl MqttConfig {
+    /// Configured port or the default for the chosen transport
+    pub fn port(&self) -> u16 {
+        self.port.unwrap_or(if self.tls { 8883 } else { 1883 })
+    }
 }
 
 impl std::fmt::Debug for MqttConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("MqttConfig")
             .field("host", &self.host)
-            .field("port", &self.port)
+            .field("port", &self.port())
+            .field("tls", &self.tls)
+            .field("ca_file", &self.ca_file)
             .field("client_id", &self.client_id)
             .field("username", &self.username)
             .field("password", &"***REDACTED***")
@@ -189,12 +211,38 @@ impl Config {
 
     /// Validate configuration logic (semantic validation beyond type checks)
     fn validate(&self) -> Result<(), ConfigError> {
-        // Duration is always positive by type, no need to validate intervals
+        // Scheduling works on whole seconds, shorter intervals would divide by zero
+        for (name, interval) in [
+            ("e3dc.interval", self.e3dc.interval),
+            (
+                "e3dc.statistic_update_interval",
+                self.e3dc.statistic_update_interval,
+            ),
+        ] {
+            if interval < Duration::from_secs(1) {
+                return Err(ConfigError::ValidationError(format!(
+                    "{} must be at least 1s",
+                    name
+                )));
+            }
+        }
 
         // Validate MQTT host is not empty
         if self.mqtt.host.is_empty() {
             return Err(ConfigError::ValidationError(
                 "mqtt.host must not be empty".to_string(),
+            ));
+        }
+
+        if self.e3dc.max_invalid_polls == 0 {
+            return Err(ConfigError::ValidationError(
+                "e3dc.max_invalid_polls must be at least 1".to_string(),
+            ));
+        }
+
+        if self.mqtt.ca_file.is_some() && !self.mqtt.tls {
+            return Err(ConfigError::ValidationError(
+                "mqtt.ca_file requires mqtt.tls = true".to_string(),
             ));
         }
 
@@ -249,5 +297,59 @@ mod tests {
 
         let config: Config = toml::from_str(toml_str).unwrap();
         assert_eq!(config.default.log_level, LogLevel::Debug);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_mqtt_tls_settings() {
+        let toml_str = r#"
+            [e3dc]
+            host = "test"
+            username = "test"
+            password = "test"
+            key = "test"
+
+            [mqtt]
+            host = "test"
+            username = "test"
+            password = "test"
+        "#;
+
+        let mut config: Config = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.mqtt.port(), 1883);
+
+        // ca_file without tls is a configuration error
+        config.mqtt.ca_file = Some("/etc/ssl/mqtt.crt".into());
+        assert!(config.validate().is_err());
+
+        config.mqtt.tls = true;
+        assert!(config.validate().is_ok());
+        assert_eq!(config.mqtt.port(), 8883);
+
+        config.mqtt.port = Some(8884);
+        assert_eq!(config.mqtt.port(), 8884);
+    }
+
+    #[test]
+    fn test_sub_second_interval_is_rejected() {
+        let toml_str = r#"
+            [e3dc]
+            host = "test"
+            username = "test"
+            password = "test"
+            key = "test"
+            interval = "500ms"
+
+            [mqtt]
+            host = "test"
+            username = "test"
+            password = "test"
+        "#;
+
+        let config: Config = toml::from_str(toml_str).unwrap();
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::ValidationError(_))
+        ));
     }
 }

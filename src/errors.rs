@@ -21,6 +21,11 @@ pub enum E3dcError {
     #[error("Missing data in tag: {0}")]
     MissingData(u32),
 
+    /// A value that cannot be real (NaN, infinite, negative counter). The snapshot it
+    /// belongs to is not published.
+    #[error("Invalid value for {field}: {value}")]
+    InvalidValue { field: &'static str, value: f64 },
+
     #[error("Invalid Datatype expected: {0}")]
     Type(String),
 
@@ -31,6 +36,9 @@ pub enum E3dcError {
 /// MQTT connection and publishing errors
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
+    #[error("Failed to read CA file '{path}': {reason}")]
+    CaFile { path: String, reason: String },
+
     #[error("Failed to publish message to topic '{topic}': {reason}")]
     PublishFailed { topic: String, reason: String },
 

@@ -3,7 +3,7 @@
 //! These tests verify the core functionality without requiring actual E3DC hardware.
 
 use e3dc_mqtt_rs::config::{E3dcConfig, MqttConfig};
-use e3dc_mqtt_rs::mqtt::context::MqttPayload;
+use e3dc_mqtt_rs::{e3dc, mqtt};
 use e3dc_mqtt_rs::errors::{E3dcError, MqttError};
 use std::time::Duration;
 use chrono::{Utc, TimeZone};
@@ -13,7 +13,9 @@ fn test_mqtt_config_debug_redacts_password() {
     let config = MqttConfig {
         root: "e3dc".to_string(),
         host: "mqtt.example.com".to_string(),
-        port: 1883,
+        port: Some(1883),
+        tls: false,
+        ca_file: None,
         client_id: None,
         username: "test-user".to_string(),
         password: "secret-password".to_string(),
@@ -38,6 +40,7 @@ fn test_e3dc_config_debug_redacts_credentials() {
         key: "secret-key".to_string(),
         interval: Duration::from_secs(5),
         statistic_update_interval: Duration::from_secs(60),
+        max_invalid_polls: 5,
     };
 
     let debug_output = format!("{:?}", config);
@@ -53,68 +56,67 @@ fn test_e3dc_config_debug_redacts_credentials() {
 }
 
 // ============================================================================
-// MQTT Payload Tests
+// MQTT JSON Payload Tests
 // ============================================================================
 
-#[test]
-fn test_mqtt_payload_f64() {
-    let value = 42.5_f64;
-    assert_eq!(value.to_payload(), "42.5");
-
-    let value = 0.0_f64;
-    assert_eq!(value.to_payload(), "0");
-
-    let value = -123.456_f64;
-    assert_eq!(value.to_payload(), "-123.456");
+fn e3dc_status() -> e3dc::Status {
+    e3dc::Status {
+        time_stamp: Utc.with_ymd_and_hms(2026, 9, 20, 10, 0, 5).unwrap()
+            + Duration::from_micros(566897),
+        power_add: 0,
+        power_pv: 1500,
+        power_battery: -300,
+        power_grid: -200,
+        power_home: 1000,
+        power_wb: 0,
+        battery_soc: 55,
+        autarky: 100,
+        self_consumption: 80,
+    }
 }
 
 #[test]
-fn test_mqtt_payload_u64() {
-    let value = 12345_u64;
-    assert_eq!(value.to_payload(), "12345");
+fn test_status_json() {
+    let json = serde_json::to_value(mqtt::Status::from_e3dc(&e3dc_status())).unwrap();
 
-    let value = 0_u64;
-    assert_eq!(value.to_payload(), "0");
+    // One snapshot with a single timestamp, truncated to whole seconds
+    assert_eq!(json["time"], "2026-09-20T10:00:05Z");
+    // Whole watts and percent stay integers, no "1500.0"
+    assert_eq!(json["solar_production"].to_string(), "1500");
+    assert_eq!(json["house_consumption"].to_string(), "1000");
+    assert_eq!(json["state_of_charge"].to_string(), "55");
+    // Signed values are split into their directions
+    assert_eq!(json["battery_charge"], 0);
+    assert_eq!(json["battery_discharge"], 300);
+    assert_eq!(json["consumption_from_grid"], 0);
+    assert_eq!(json["export_to_grid"], 200);
+    assert_eq!(json["autarky"].to_string(), "100");
+    assert_eq!(json["self_consumption"].to_string(), "80");
+}
+
+fn e3dc_counters() -> e3dc::EnergyCounters {
+    e3dc::EnergyCounters {
+        time_stamp: Utc.with_ymd_and_hms(2026, 9, 20, 9, 45, 0).unwrap(),
+        solar_production: 41978868,
+        ac_production: 36974248,
+        consumption: 60423708,
+        bat_power_in: 9908474,
+        bat_power_out: 9561104,
+        grid_power_in: 14403879,
+        grid_power_out: 37400956,
+    }
 }
 
 #[test]
-fn test_mqtt_payload_bool() {
-    let value = true;
-    assert_eq!(value.to_payload(), "true");
-
-    let value = false;
-    assert_eq!(value.to_payload(), "false");
-}
-
-#[test]
-fn test_mqtt_payload_string() {
-    let value = "test".to_string();
-    assert_eq!(value.to_payload(), "test");
-
-    let value = "".to_string();
-    assert_eq!(value.to_payload(), "");
-}
-
-#[test]
-fn test_mqtt_payload_vec_f64() {
-    let values = vec![1.0, 2.5, 3.14];
-    assert_eq!(values.to_payload(), "[1,2.5,3.14]");
-
-    let empty: Vec<f64> = vec![];
-    assert_eq!(empty.to_payload(), "[]");
-
-    let single = vec![42.0];
-    assert_eq!(single.to_payload(), "[42]");
-}
-
-#[test]
-fn test_mqtt_payload_datetime() {
-    let dt = Utc.with_ymd_and_hms(2024, 1, 15, 12, 30, 45).unwrap();
-    let payload = dt.to_payload();
-
-    // Should be RFC3339 format
-    assert!(payload.starts_with("2024-01-15T12:30:45"));
-    assert!(payload.contains("Z") || payload.contains("+") || payload.contains("-"));
+fn test_energy_counters_json() {
+    let json = serde_json::to_value(mqtt::EnergyCounters::from_e3dc(&e3dc_counters())).unwrap();
+    assert_eq!(json["time"], "2026-09-20T09:45:00Z");
+    // Whole Wh, no "41978868.0"
+    assert_eq!(json["solar_production_total"].to_string(), "41978868");
+    assert_eq!(json["house_consumption_total"], 60423708_u64);
+    // E3DC "grid in" is feed-in, "grid out" is consumption from grid
+    assert_eq!(json["export_to_grid_total"], 14403879_u64);
+    assert_eq!(json["consumption_from_grid_total"], 37400956_u64);
 }
 
 // ============================================================================
@@ -176,33 +178,6 @@ fn test_duration_formats() {
 // ============================================================================
 
 #[test]
-fn test_mqtt_payload_special_floats() {
-    // Test infinity and NaN handling
-    let inf = f64::INFINITY;
-    let payload = inf.to_payload();
-    assert!(payload == "inf" || payload.contains("inf"));
-
-    let neg_inf = f64::NEG_INFINITY;
-    let payload = neg_inf.to_payload();
-    assert!(payload == "-inf" || payload.contains("inf"));
-
-    let nan = f64::NAN;
-    let payload = nan.to_payload();
-    assert!(payload == "NaN" || payload.contains("NaN"));
-}
-
-#[test]
-fn test_mqtt_payload_vec_with_special_values() {
-    let values = vec![0.0, f64::INFINITY, -42.5, f64::NAN];
-    let payload = values.to_payload();
-
-    // Should contain all values in some form
-    assert!(payload.starts_with("["));
-    assert!(payload.ends_with("]"));
-    assert!(payload.contains(","));
-}
-
-#[test]
 fn test_error_type_implements_std_error() {
     // Verify that our error types implement std::error::Error
     let e3dc_err = E3dcError::MissingTag(1);
@@ -221,7 +196,9 @@ fn test_config_empty_strings() {
     let config = MqttConfig {
         root: "".to_string(),  // Empty root should be allowed
         host: "mqtt.example.com".to_string(),
-        port: 1883,
+        port: Some(1883),
+        tls: false,
+        ca_file: None,
         client_id: None,
         username: "".to_string(),
         password: "".to_string(),
@@ -238,31 +215,37 @@ fn test_config_port_ranges() {
     let config = MqttConfig {
         root: "e3dc".to_string(),
         host: "mqtt.example.com".to_string(),
-        port: 1, // Minimum valid port
+        port: Some(1), // Minimum valid port
+        tls: false,
+        ca_file: None,
         client_id: None,
         username: "test".to_string(),
         password: "test".to_string(),
     };
-    assert_eq!(config.port, 1);
+    assert_eq!(config.port(), 1);
 
     let config = MqttConfig {
         root: "e3dc".to_string(),
         host: "mqtt.example.com".to_string(),
-        port: 65535, // Maximum valid port
+        port: Some(65535), // Maximum valid port
+        tls: false,
+        ca_file: None,
         client_id: None,
         username: "test".to_string(),
         password: "test".to_string(),
     };
-    assert_eq!(config.port, 65535);
+    assert_eq!(config.port(), 65535);
 
     let config = MqttConfig {
         root: "e3dc".to_string(),
         host: "mqtt.example.com".to_string(),
-        port: 8883, // Common TLS port
+        port: Some(8883), // Common TLS port
+        tls: false,
+        ca_file: None,
         client_id: Some("custom-id".to_string()),
         username: "test".to_string(),
         password: "test".to_string(),
     };
-    assert_eq!(config.port, 8883);
+    assert_eq!(config.port(), 8883);
     assert_eq!(config.client_id, Some("custom-id".to_string()));
 }
